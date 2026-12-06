@@ -196,9 +196,8 @@ export default function App() {
             ) : (
               <button
                 type="button"
-                onClick={startSearch}
-                disabled={!wsConnected}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+                onClick={() => startSearch()}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0"
               >
                 Bắt đầu gọi
               </button>
@@ -400,9 +399,8 @@ export default function App() {
                 <div className="pt-2 border-t border-white/10 space-y-3">
                   <button
                     type="button"
-                    onClick={startSearch}
-                    disabled={!wsConnected}
-                    className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-semibold transition-colors whitespace-nowrap"
+                    onClick={() => startSearch()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-colors whitespace-nowrap"
                   >
                     <Video className="w-4 h-4" />
                     <span>Tìm người ngẫu nhiên</span>
@@ -498,22 +496,50 @@ export default function App() {
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0B0E15]/90 px-6 text-center">
                   <Loader2 className="w-10 h-10 text-blue-500 animate-spin mb-4" />
                   <h2 className="text-xl font-bold text-white">
-                    Đang tìm người ngẫu nhiên...
+                    {wsConnected
+                      ? 'Đang tìm người ngẫu nhiên...'
+                      : 'Đang kết nối máy chủ tìm kiếm...'}
                   </h2>
                   <p className="mt-2 text-sm text-slate-300 max-w-md">
-                    Chủ đề: {activeTopicLabel} · Hiện có{' '}
+                    Chủ đề: {activeTopicLabel} ·{' '}
                     <span className="font-mono tabular-nums text-white">
                       {stats.onlineCount}
                     </span>{' '}
-                    người đang trực tuyến trên ứng dụng.
+                    trực tuyến ·{' '}
+                    <span className="font-mono tabular-nums text-white">
+                      {stats.searchingCount}
+                    </span>{' '}
+                    đang tìm
                   </p>
-                  {stats.onlineCount <= 1 && (
+                  {stats.onlineCount <= 1 ? (
                     <p className="mt-3 text-xs text-slate-400 max-w-md">
                       Hiện tại chỉ có một mình bạn trực tuyến. Bạn có thể mở thêm một tab trình
                       duyệt khác hoặc chia sẻ liên kết bên dưới để gọi thử ngay.
                     </p>
-                  )}
+                  ) : stats.searchingCount <= 1 ? (
+                    <p className="mt-3 text-xs text-amber-200/90 max-w-md">
+                      Đang có {stats.onlineCount} người trực tuyến, nhưng người kia vẫn đang ở phòng
+                      chờ chưa bấm Tìm người ngẫu nhiên.
+                    </p>
+                  ) : topic !== 'all' ? (
+                    <p className="mt-3 text-xs text-amber-200/90 max-w-md">
+                      Có người khác đang tìm ở chủ đề khác. Bấm mở rộng sang Tất cả chủ đề để ghép
+                      ngay.
+                    </p>
+                  ) : null}
                   <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                    {topic !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopic('all');
+                          startSearch('all');
+                        }}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition-colors whitespace-nowrap"
+                      >
+                        <span>Tìm tất cả chủ đề</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleCopyInviteLink}

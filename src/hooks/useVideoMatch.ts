@@ -21,6 +21,39 @@ export interface UseVideoMatchOptions {
   autoRequeue: boolean;
 }
 
+function getUserMediaWithTimeout(
+  constraints: MediaStreamConstraints,
+  timeoutMs = 8000
+): Promise<MediaStream> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new DOMException('Camera or microphone request timed out', 'TimeoutError'));
+      }
+    }, timeoutMs);
+
+    navigator.mediaDevices
+      .getUserMedia(constraints)
+      .then((stream) => {
+        if (settled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(stream);
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 function describeMediaError(err: unknown, mode: 'audio-only' | 'none'): string {
   const name = err instanceof DOMException ? err.name : '';
   if (mode === 'audio-only') {
@@ -30,6 +63,9 @@ function describeMediaError(err: unknown, mode: 'audio-only' | 'none'): string {
     if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
       return 'Quyền camera bị từ chối — đang dùng chế độ chỉ âm thanh.';
     }
+    if (name === 'TimeoutError') {
+      return 'Camera phản hồi quá lâu — đang dùng chế độ chỉ âm thanh.';
+    }
     return 'Không tìm thấy camera khả dụng — đang dùng chế độ chỉ âm thanh.';
   }
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
@@ -37,6 +73,9 @@ function describeMediaError(err: unknown, mode: 'audio-only' | 'none'): string {
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
     return 'Camera và micro đang được tab hoặc ứng dụng khác sử dụng.';
+  }
+  if (name === 'TimeoutError') {
+    return 'Thiết bị camera/micro phản hồi quá lâu. Bạn vẫn có thể kết nối để xem và nhắn tin.';
   }
   return 'Chưa tìm thấy camera/micro. Bạn vẫn có thể kết nối để xem và nhắn tin.';
 }
@@ -84,6 +123,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
   const makingOfferRef = useRef(false);
   const ignoreOfferRef = useRef(false);
   const suppressNegotiationRef = useRef(false);
+  const needsNegotiationRef = useRef(false);
   const iceRestartAttemptedRef = useRef(false);
   const connectWatchdogRef = useRef<number | null>(null);
   const iceRestartTimerRef = useRef<number | null>(null);
@@ -173,32 +213,62 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     }
   }, []);
 
-  const attachStreamToPeerConnection = useCallback(async (stream: MediaStream) => {
-    const pc = pcRef.current;
-    if (!pc || pc.signalingState === 'closed') return;
+  const attachStreamToPeerConnection = useCallback(
+    async (stream: MediaStream) => {
+      const pc = pcRef.current;
+      const roomId = roomIdRef.current;
+      if (!pc || !roomId || pc.signalingState === 'closed') return;
 
-    for (const kind of ['audio', 'video'] as const) {
-      const track = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
-      if (!track) continue;
+      let shouldRenegotiate = false;
 
-      const senders = pc.getSenders();
-      const transceivers = pc.getTransceivers();
+      for (const kind of ['audio', 'video'] as const) {
+        const track = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
+        if (!track) continue;
 
-      const existingSender =
-        senders.find((s) => s.track?.kind === kind) ??
-        transceivers.find((t) => t.receiver.track?.kind === kind)?.sender;
+        const senders = pc.getSenders();
+        const transceivers = pc.getTransceivers();
 
-      if (existingSender) {
-        await existingSender.replaceTrack(track);
-        const matchedTransceiver = transceivers.find((t) => t.sender === existingSender);
-        if (matchedTransceiver && matchedTransceiver.direction === 'recvonly') {
-          matchedTransceiver.direction = 'sendrecv';
+        const existingSender =
+          senders.find((s) => s.track?.kind === kind) ??
+          transceivers.find((t) => t.receiver.track?.kind === kind)?.sender;
+
+        if (existingSender) {
+          await existingSender.replaceTrack(track);
+          const matchedTransceiver = transceivers.find((t) => t.sender === existingSender);
+          if (matchedTransceiver && matchedTransceiver.direction === 'recvonly') {
+            matchedTransceiver.direction = 'sendrecv';
+            shouldRenegotiate = true;
+          }
+        } else {
+          pc.addTrack(track, stream);
+          shouldRenegotiate = true;
         }
-      } else {
-        pc.addTrack(track, stream);
       }
-    }
-  }, []);
+
+      if (shouldRenegotiate && pcRef.current === pc && roomIdRef.current === roomId) {
+        if (pc.signalingState === 'stable') {
+          try {
+            makingOfferRef.current = true;
+            const offer = await pc.createOffer();
+            if (roomIdRef.current !== roomId || pcRef.current !== pc) return;
+            await pc.setLocalDescription(offer);
+            sendWs({
+              type: 'signal:offer',
+              roomId,
+              payload: pc.localDescription?.toJSON() ?? offer,
+            });
+          } catch {
+            // Will retry on next stable state if needed
+          } finally {
+            makingOfferRef.current = false;
+          }
+        } else {
+          needsNegotiationRef.current = true;
+        }
+      }
+    },
+    [sendWs]
+  );
 
   const initLocalMedia = useCallback(
     async (deviceId?: string, forceRestart = false): Promise<MediaStream | null> => {
@@ -225,20 +295,23 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
 
           // 1) Try preferred HD video + audio
           try {
-            stream = await navigator.mediaDevices.getUserMedia({
+            stream = await getUserMediaWithTimeout({
               video: primaryVideo,
               audio: { echoCancellation: true, noiseSuppression: true },
             });
           } catch (err) {
             lastErr = err;
             // 2) Retry relaxed generic video + audio (handles OverconstrainedError / facingMode issues)
-            try {
-              stream = await navigator.mediaDevices.getUserMedia({
-                video: deviceId ? { deviceId: { ideal: deviceId } } : true,
-                audio: true,
-              });
-            } catch (err2) {
-              lastErr = err2;
+            const errName = err instanceof DOMException ? err.name : '';
+            if (errName !== 'NotAllowedError' && errName !== 'PermissionDeniedError') {
+              try {
+                stream = await getUserMediaWithTimeout({
+                  video: deviceId ? { deviceId: { ideal: deviceId } } : true,
+                  audio: true,
+                });
+              } catch (err2) {
+                lastErr = err2;
+              }
             }
           }
 
@@ -260,7 +333,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
 
           // 3) Fallback: audio-only (common when another tab holds the webcam)
           try {
-            const audioStream = await navigator.mediaDevices.getUserMedia({
+            const audioStream = await getUserMediaWithTimeout({
               video: false,
               audio: { echoCancellation: true, noiseSuppression: true },
             });
@@ -278,7 +351,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
           } catch (audioErr) {
             // 4) Fallback: video-only if mic failed/missing
             try {
-              const videoOnlyStream = await navigator.mediaDevices.getUserMedia({
+              const videoOnlyStream = await getUserMediaWithTimeout({
                 video: true,
                 audio: false,
               });
@@ -368,6 +441,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     makingOfferRef.current = false;
     ignoreOfferRef.current = false;
     suppressNegotiationRef.current = false;
+    needsNegotiationRef.current = false;
     iceRestartAttemptedRef.current = false;
 
     if (pcRef.current) {
@@ -376,6 +450,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
       pcRef.current.onconnectionstatechange = null;
       pcRef.current.oniceconnectionstatechange = null;
       pcRef.current.onnegotiationneeded = null;
+      pcRef.current.onsignalingstatechange = null;
       pcRef.current.close();
       pcRef.current = null;
     }
@@ -479,13 +554,19 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
         }
       };
 
-      pc.onnegotiationneeded = async () => {
-        if (suppressNegotiationRef.current || roomIdRef.current !== roomId) return;
-        if (pc.signalingState !== 'stable') return;
+      const runNegotiation = async () => {
+        if (suppressNegotiationRef.current || roomIdRef.current !== roomId || pcRef.current !== pc) {
+          return;
+        }
+        if (pc.signalingState !== 'stable') {
+          needsNegotiationRef.current = true;
+          return;
+        }
+        needsNegotiationRef.current = false;
         try {
           makingOfferRef.current = true;
           const offer = await pc.createOffer();
-          if (roomIdRef.current !== roomId || pc.signalingState !== 'stable') return;
+          if (roomIdRef.current !== roomId || pcRef.current !== pc) return;
           await pc.setLocalDescription(offer);
           sendWs({
             type: 'signal:offer',
@@ -496,6 +577,16 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
           // Ignore negotiation collisions; Perfect Negotiation handles retries
         } finally {
           makingOfferRef.current = false;
+        }
+      };
+
+      pc.onnegotiationneeded = () => {
+        void runNegotiation();
+      };
+
+      pc.onsignalingstatechange = () => {
+        if (pc.signalingState === 'stable' && needsNegotiationRef.current) {
+          void runNegotiation();
         }
       };
 
@@ -576,28 +667,38 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     }
   }, []);
 
-  const startSearch = useCallback(async () => {
-    clearAutoRequeue();
-    setConnectionError(null);
-    setPartnerLeftReason(null);
-    setPartner(null);
-    setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
-    setMessages([]);
-    setCallDuration(0);
-    cleanupPeerConnection();
-    roomIdRef.current = null;
+  const startSearch = useCallback(
+    (overrideTopic?: TopicId) => {
+      clearAutoRequeue();
+      setConnectionError(null);
+      setPartnerLeftReason(null);
+      setPartner(null);
+      setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
+      setMessages([]);
+      setCallDuration(0);
+      cleanupPeerConnection();
+      roomIdRef.current = null;
 
-    if (!localStreamRef.current) {
-      await initLocalMedia(selectedVideoDeviceIdRef.current || undefined);
-    }
+      const activeTopic =
+        typeof overrideTopic === 'string' ? overrideTopic : topicRef.current;
+      topicRef.current = activeTopic;
 
-    setCallStatus('searching');
-    sendWs({
-      type: 'join-queue',
-      displayName: displayNameRef.current,
-      topic: topicRef.current,
-    });
-  }, [cleanupPeerConnection, clearAutoRequeue, initLocalMedia, sendWs]);
+      // Immediately transition UI & enter matchmaking queue without blocking on camera permission
+      callStatusRef.current = 'searching';
+      setCallStatus('searching');
+
+      sendWs({
+        type: 'join-queue',
+        displayName: displayNameRef.current,
+        topic: activeTopic,
+      });
+
+      if (!localStreamRef.current) {
+        void initLocalMedia(selectedVideoDeviceIdRef.current || undefined);
+      }
+    },
+    [cleanupPeerConnection, clearAutoRequeue, initLocalMedia, sendWs]
+  );
 
   const nextPartner = useCallback(() => {
     clearAutoRequeue();
@@ -609,6 +710,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     setCallDuration(0);
     cleanupPeerConnection();
     roomIdRef.current = null;
+    callStatusRef.current = 'searching';
     setCallStatus('searching');
 
     sendWs({
@@ -628,6 +730,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     setCallDuration(0);
     cleanupPeerConnection();
     roomIdRef.current = null;
+    callStatusRef.current = 'searching';
     setCallStatus('searching');
 
     sendWs({
@@ -647,6 +750,7 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     setMessages([]);
     setCallDuration(0);
     setConnectionError(null);
+    callStatusRef.current = 'idle';
     setCallStatus('idle');
     sendWs({ type: 'hangup' });
   }, [cleanupPeerConnection, clearAutoRequeue, sendWs]);
