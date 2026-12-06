@@ -14,7 +14,8 @@ const ALLOWED_TOPICS = new Set<TopicId>(['all', 'chat', 'tech', 'music', 'langua
 
 interface ClientRecord {
   id: string;
-  ws: WebSocket;
+  ws: WebSocket | null;
+  sseRes: express.Response | null;
   isAlive: boolean;
   displayName: string;
   topic: TopicId;
@@ -53,6 +54,8 @@ function topicsCompatible(a: TopicId, b: TopicId): boolean {
 
 async function startServer() {
   const app = express();
+  app.use(express.json({ limit: '256kb' }));
+
   const port = Number(process.env.PORT || 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -60,18 +63,31 @@ async function startServer() {
   const waitingQueue: string[] = [];
   const activeRooms = new Map<string, RoomRecord>();
 
+  function isClientOpen(client: ClientRecord): boolean {
+    if (client.ws && client.ws.readyState === WebSocket.OPEN) return true;
+    if (client.sseRes && !client.sseRes.writableEnded) return true;
+    return false;
+  }
+
+  function sendToClient(client: ClientRecord, data: unknown) {
+    const payload = typeof data === 'string' ? data : JSON.stringify(data);
+    try {
+      if (client.ws && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(payload);
+      } else if (client.sseRes && !client.sseRes.writableEnded) {
+        client.sseRes.write(`data: ${payload}\n\n`);
+      }
+    } catch {
+      // Ignore write errors on closing sockets/streams
+    }
+  }
+
   function getStats() {
     return {
       onlineCount: clients.size,
       searchingCount: waitingQueue.length,
       inCallCount: activeRooms.size * 2,
     };
-  }
-
-  function sendJson(ws: WebSocket, data: unknown) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(data));
-    }
   }
 
   let statsTimer: NodeJS.Timeout | null = null;
@@ -82,8 +98,8 @@ async function startServer() {
       const stats = getStats();
       const payload = JSON.stringify({ type: 'stats', ...stats });
       for (const client of clients.values()) {
-        if (client.ws.readyState === WebSocket.OPEN) {
-          client.ws.send(payload);
+        if (isClientOpen(client)) {
+          sendToClient(client, payload);
         }
       }
     }, 120);
@@ -122,7 +138,7 @@ async function startServer() {
       partner.roomId = null;
       partner.status = 'idle';
       partner.lastMatchEndedAt = Date.now();
-      sendJson(partner.ws, {
+      sendToClient(partner, {
         type: 'partner-left',
         roomId,
         reason,
@@ -131,11 +147,18 @@ async function startServer() {
     broadcastStats();
   }
 
+  function cleanupClient(clientId: string) {
+    removeFromQueue(clientId);
+    endRoom(clientId, 'disconnected');
+    clients.delete(clientId);
+    broadcastStats();
+  }
+
   const REMATCH_COOLDOWN_MS = 2200;
 
   function tryMatchClient(clientId: string) {
     const client = clients.get(clientId);
-    if (!client || client.status !== 'searching' || client.ws.readyState !== WebSocket.OPEN) {
+    if (!client || client.status !== 'searching' || !isClientOpen(client)) {
       return;
     }
 
@@ -151,7 +174,7 @@ async function startServer() {
       if (
         !candidate ||
         candidate.status !== 'searching' ||
-        candidate.ws.readyState !== WebSocket.OPEN
+        !isClientOpen(candidate)
       ) {
         continue;
       }
@@ -182,7 +205,6 @@ async function startServer() {
     const chosenIndex = freshIndex !== -1 ? freshIndex : rematchIndex;
 
     if (chosenIndex === -1) {
-      // Check if there is a recent partner in queue waiting for cooldown
       const hasCoolingPartner = waitingQueue.some((id) => {
         if (id === clientId) return false;
         const c = clients.get(id);
@@ -226,7 +248,7 @@ async function startServer() {
       createdAt: Date.now(),
     });
 
-    sendJson(client.ws, {
+    sendToClient(client, {
       type: 'matched',
       roomId,
       initiator: true,
@@ -237,7 +259,7 @@ async function startServer() {
       },
     });
 
-    sendJson(partner.ws, {
+    sendToClient(partner, {
       type: 'matched',
       roomId,
       initiator: false,
@@ -269,9 +291,124 @@ async function startServer() {
 
     client.status = 'searching';
     waitingQueue.push(client.id);
-    sendJson(client.ws, { type: 'queued', topic: client.topic });
+    sendToClient(client, { type: 'queued', topic: client.topic });
     broadcastStats();
     tryMatchClient(client.id);
+  }
+
+  function handleClientMessage(clientId: string, msg: Record<string, unknown>) {
+    const client = clients.get(clientId);
+    if (!client || !msg || typeof msg.type !== 'string') return;
+    client.isAlive = true;
+
+    switch (msg.type) {
+      case 'join-queue': {
+        joinQueue(clientId, msg.displayName, msg.topic);
+        break;
+      }
+      case 'leave-queue':
+      case 'hangup': {
+        removeFromQueue(clientId);
+        endRoom(clientId, 'hangup');
+        client.status = 'idle';
+        broadcastStats();
+        break;
+      }
+      case 'next': {
+        joinQueue(clientId, msg.displayName, msg.topic);
+        break;
+      }
+      case 'block-and-next': {
+        if (client.roomId) {
+          const room = activeRooms.get(client.roomId);
+          if (room) {
+            const partner = getPartner(room, clientId);
+            if (partner) {
+              client.blockedIds.add(partner.id);
+            }
+          }
+        }
+        joinQueue(clientId, msg.displayName, msg.topic);
+        break;
+      }
+      case 'signal:offer':
+      case 'signal:answer':
+      case 'signal:ice-candidate': {
+        if (
+          typeof msg.roomId !== 'string' ||
+          client.roomId !== msg.roomId ||
+          !msg.payload ||
+          typeof msg.payload !== 'object'
+        ) {
+          return;
+        }
+        const room = activeRooms.get(msg.roomId);
+        if (!room) return;
+        const partner = getPartner(room, clientId);
+        if (!partner) return;
+
+        sendToClient(partner, {
+          type: msg.type,
+          roomId: msg.roomId,
+          payload: msg.payload,
+        });
+        break;
+      }
+      case 'media:state': {
+        if (
+          typeof msg.roomId !== 'string' ||
+          client.roomId !== msg.roomId ||
+          typeof msg.micEnabled !== 'boolean' ||
+          typeof msg.cameraEnabled !== 'boolean'
+        ) {
+          return;
+        }
+        const room = activeRooms.get(msg.roomId);
+        if (!room) return;
+        const partner = getPartner(room, clientId);
+        if (!partner) return;
+
+        sendToClient(partner, {
+          type: 'media:state',
+          roomId: msg.roomId,
+          micEnabled: msg.micEnabled,
+          cameraEnabled: msg.cameraEnabled,
+        });
+        break;
+      }
+      case 'chat:message': {
+        if (typeof msg.roomId !== 'string' || client.roomId !== msg.roomId) {
+          return;
+        }
+        if (typeof msg.text !== 'string') return;
+        const text = msg.text.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').trim();
+        if (!text || text.length > 500) return;
+
+        const room = activeRooms.get(msg.roomId);
+        if (!room) return;
+
+        const chatPayload = {
+          type: 'chat:message',
+          message: {
+            id: crypto.randomUUID(),
+            roomId: msg.roomId,
+            senderId: client.id,
+            senderName: client.displayName,
+            text,
+            timestamp: Date.now(),
+          },
+        };
+
+        sendToClient(client, chatPayload);
+        const partner = getPartner(room, clientId);
+        if (partner) {
+          sendToClient(partner, chatPayload);
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   app.get('/api/health', (_req, res) => {
@@ -303,6 +440,64 @@ async function startServer() {
     res.json({ iceServers });
   });
 
+  // HTTP SSE fallback channel when WebSocket upgrade is blocked by proxy/firewall
+  app.get('/api/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+
+    const clientId = crypto.randomUUID();
+    const client: ClientRecord = {
+      id: clientId,
+      ws: null,
+      sseRes: res,
+      isAlive: true,
+      displayName: `Người dùng ${clientId.slice(0, 4).toUpperCase()}`,
+      topic: 'all',
+      status: 'idle',
+      roomId: null,
+      lastPartnerId: null,
+      lastMatchEndedAt: 0,
+      blockedIds: new Set<string>(),
+    };
+
+    clients.set(clientId, client);
+
+    sendToClient(client, {
+      type: 'welcome',
+      clientId,
+      stats: getStats(),
+    });
+    broadcastStats();
+
+    req.on('close', () => {
+      if (clients.get(clientId)?.sseRes === res) {
+        cleanupClient(clientId);
+      }
+    });
+  });
+
+  app.post('/api/action', (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body.clientId !== 'string') {
+      res.status(400).json({ ok: false, error: 'Missing clientId' });
+      return;
+    }
+
+    const client = clients.get(body.clientId);
+    if (!client) {
+      res.status(404).json({ ok: false, error: 'Session expired' });
+      return;
+    }
+
+    handleClientMessage(body.clientId, body);
+    res.json({ ok: true });
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -323,6 +518,7 @@ async function startServer() {
     server,
     path: '/ws',
     maxPayload: 256 * 1024,
+    perMessageDeflate: false,
   });
 
   wss.on('connection', (ws) => {
@@ -330,6 +526,7 @@ async function startServer() {
     const client: ClientRecord = {
       id: clientId,
       ws,
+      sseRes: null,
       isAlive: true,
       displayName: `Người dùng ${clientId.slice(0, 4).toUpperCase()}`,
       topic: 'all',
@@ -342,7 +539,7 @@ async function startServer() {
 
     clients.set(clientId, client);
 
-    sendJson(ws, {
+    sendToClient(client, {
       type: 'welcome',
       clientId,
       stats: getStats(),
@@ -358,146 +555,45 @@ async function startServer() {
       try {
         msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
       } catch {
-        sendJson(ws, { type: 'error', message: 'Dữ liệu không hợp lệ.' });
+        sendToClient(client, { type: 'error', message: 'Dữ liệu không hợp lệ.' });
         return;
       }
 
-      if (!msg || typeof msg.type !== 'string') return;
-
-      switch (msg.type) {
-        case 'join-queue': {
-          joinQueue(clientId, msg.displayName, msg.topic);
-          break;
-        }
-        case 'leave-queue':
-        case 'hangup': {
-          removeFromQueue(clientId);
-          endRoom(clientId, 'hangup');
-          client.status = 'idle';
-          broadcastStats();
-          break;
-        }
-        case 'next': {
-          joinQueue(clientId, msg.displayName, msg.topic);
-          break;
-        }
-        case 'block-and-next': {
-          if (client.roomId) {
-            const room = activeRooms.get(client.roomId);
-            if (room) {
-              const partner = getPartner(room, clientId);
-              if (partner) {
-                client.blockedIds.add(partner.id);
-              }
-            }
-          }
-          joinQueue(clientId, msg.displayName, msg.topic);
-          break;
-        }
-        case 'signal:offer':
-        case 'signal:answer':
-        case 'signal:ice-candidate': {
-          if (
-            typeof msg.roomId !== 'string' ||
-            client.roomId !== msg.roomId ||
-            !msg.payload ||
-            typeof msg.payload !== 'object'
-          ) {
-            return;
-          }
-          const room = activeRooms.get(msg.roomId);
-          if (!room) return;
-          const partner = getPartner(room, clientId);
-          if (!partner) return;
-
-          sendJson(partner.ws, {
-            type: msg.type,
-            roomId: msg.roomId,
-            payload: msg.payload,
-          });
-          break;
-        }
-        case 'media:state': {
-          if (
-            typeof msg.roomId !== 'string' ||
-            client.roomId !== msg.roomId ||
-            typeof msg.micEnabled !== 'boolean' ||
-            typeof msg.cameraEnabled !== 'boolean'
-          ) {
-            return;
-          }
-          const room = activeRooms.get(msg.roomId);
-          if (!room) return;
-          const partner = getPartner(room, clientId);
-          if (!partner) return;
-
-          sendJson(partner.ws, {
-            type: 'media:state',
-            roomId: msg.roomId,
-            micEnabled: msg.micEnabled,
-            cameraEnabled: msg.cameraEnabled,
-          });
-          break;
-        }
-        case 'chat:message': {
-          if (typeof msg.roomId !== 'string' || client.roomId !== msg.roomId) {
-            return;
-          }
-          if (typeof msg.text !== 'string') return;
-          const text = msg.text.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').trim();
-          if (!text || text.length > 500) return;
-
-          const room = activeRooms.get(msg.roomId);
-          if (!room) return;
-
-          const chatPayload = {
-            type: 'chat:message',
-            message: {
-              id: crypto.randomUUID(),
-              roomId: msg.roomId,
-              senderId: client.id,
-              senderName: client.displayName,
-              text,
-              timestamp: Date.now(),
-            },
-          };
-
-          sendJson(client.ws, chatPayload);
-          const partner = getPartner(room, clientId);
-          if (partner) {
-            sendJson(partner.ws, chatPayload);
-          }
-          break;
-        }
-        default:
-          break;
-      }
+      handleClientMessage(clientId, msg);
     });
 
     ws.on('close', () => {
-      removeFromQueue(clientId);
-      endRoom(clientId, 'disconnected');
-      clients.delete(clientId);
-      broadcastStats();
+      if (clients.get(clientId)?.ws === ws) {
+        cleanupClient(clientId);
+      }
     });
   });
 
   const heartbeatInterval = setInterval(() => {
     for (const [id, client] of clients.entries()) {
-      if (!client.isAlive) {
-        client.ws.terminate();
-        removeFromQueue(id);
-        endRoom(id, 'disconnected');
-        clients.delete(id);
-        broadcastStats();
-        continue;
-      }
-      client.isAlive = false;
-      if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.ping();
+      if (client.ws) {
+        if (!client.isAlive) {
+          client.ws.terminate();
+          cleanupClient(id);
+          continue;
+        }
+        client.isAlive = false;
+        if (client.ws.readyState === WebSocket.OPEN) {
+          client.ws.ping();
+        }
+      } else if (client.sseRes) {
+        if (client.sseRes.writableEnded) {
+          cleanupClient(id);
+          continue;
+        }
+        try {
+          client.sseRes.write(': ping\n\n');
+        } catch {
+          cleanupClient(id);
+        }
       }
     }
-  }, 25000);
+  }, 15000);
 
   wss.on('close', () => {
     clearInterval(heartbeatInterval);

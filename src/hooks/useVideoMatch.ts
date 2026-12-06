@@ -114,6 +114,10 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
   const [connectionError, setConnectionError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const sseRef = useRef<EventSource | null>(null);
+  const clientIdRef = useRef<string | null>(null);
+  const transportModeRef = useRef<'ws' | 'sse'>('ws');
+  const postQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const roomIdRef = useRef<string | null>(null);
@@ -174,6 +178,34 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
       ws.send(JSON.stringify(payload));
       return true;
     }
+
+    if (
+      transportModeRef.current === 'sse' &&
+      sseRef.current &&
+      sseRef.current.readyState !== EventSource.CLOSED &&
+      clientIdRef.current
+    ) {
+      const targetClientId = clientIdRef.current;
+      postQueueRef.current = postQueueRef.current
+        .then(async () => {
+          const res = await fetch('/api/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clientId: targetClientId,
+              ...(payload as Record<string, unknown>),
+            }),
+          });
+          if (res.status === 404) {
+            setWsConnected(false);
+          }
+        })
+        .catch(() => {
+          // Ignore transient network errors; SSE reconnect handles recovery
+        });
+      return true;
+    }
+
     return false;
   }, []);
 
@@ -803,10 +835,18 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
     [sendWs]
   );
 
-  // Connect WebSocket signaling
+  // Connect signaling (WebSocket primary with automatic HTTP SSE + POST fallback)
   useEffect(() => {
     let disposed = false;
     let backoffMs = 1000;
+    let handshakeTimer: number | null = null;
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer !== null) {
+        window.clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+    };
 
     const enqueueSignal = (task: () => Promise<void>) => {
       signalChainRef.current = signalChainRef.current.then(task).catch(() => {
@@ -814,237 +854,326 @@ export function useVideoMatch({ displayName, topic, autoRequeue }: UseVideoMatch
       });
     };
 
-    const connect = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-      wsRef.current = ws;
+    const handleServerMessage = (rawData: string) => {
+      let msg: ServerMessage;
+      try {
+        msg = JSON.parse(rawData) as ServerMessage;
+      } catch {
+        return;
+      }
 
-      ws.onopen = () => {
-        setWsConnected(true);
-        setConnectionError(null);
-        backoffMs = 1000;
+      switch (msg.type) {
+        case 'welcome': {
+          clientIdRef.current = msg.clientId;
+          setClientId(msg.clientId);
+          setStats(msg.stats);
+          setWsConnected(true);
+          setConnectionError(null);
+          backoffMs = 1000;
 
-        // If client was searching when WS reconnected, re-enter matchmaking queue
-        if (callStatusRef.current === 'searching') {
-          ws.send(
-            JSON.stringify({
+          if (callStatusRef.current === 'searching') {
+            sendWs({
               type: 'join-queue',
               displayName: displayNameRef.current,
               topic: topicRef.current,
-            })
-          );
-        }
-      };
-
-      ws.onmessage = (event) => {
-        let msg: ServerMessage;
-        try {
-          msg = JSON.parse(event.data as string) as ServerMessage;
-        } catch {
-          return;
-        }
-
-        switch (msg.type) {
-          case 'welcome': {
-            setClientId(msg.clientId);
-            setStats(msg.stats);
-            break;
-          }
-          case 'stats': {
-            setStats({
-              onlineCount: msg.onlineCount,
-              searchingCount: msg.searchingCount,
-              inCallCount: msg.inCallCount,
             });
-            break;
           }
-          case 'queued': {
-            setCallStatus('searching');
-            break;
-          }
-          case 'matched': {
-            enqueueSignal(async () => {
-              clearAutoRequeue();
-              roomIdRef.current = msg.roomId;
-              isInitiatorRef.current = msg.initiator;
-              politeRef.current = !msg.initiator;
-              setPartner(msg.partner);
-              setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
-              setPartnerLeftReason(null);
-              setConnectionError(null);
-              setMessages([]);
-              setCallDuration(0);
-              setCallStatus('connecting');
+          break;
+        }
+        case 'stats': {
+          setStats({
+            onlineCount: msg.onlineCount,
+            searchingCount: msg.searchingCount,
+            inCallCount: msg.inCallCount,
+          });
+          break;
+        }
+        case 'queued': {
+          setCallStatus('searching');
+          break;
+        }
+        case 'matched': {
+          enqueueSignal(async () => {
+            clearAutoRequeue();
+            roomIdRef.current = msg.roomId;
+            isInitiatorRef.current = msg.initiator;
+            politeRef.current = !msg.initiator;
+            setPartner(msg.partner);
+            setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
+            setPartnerLeftReason(null);
+            setConnectionError(null);
+            setMessages([]);
+            setCallDuration(0);
+            setCallStatus('connecting');
 
-              const pc = createPeerConnection(msg.roomId, msg.initiator);
+            const pc = createPeerConnection(msg.roomId, msg.initiator);
 
-              // Share current mic/camera state immediately
-              const stream = localStreamRef.current;
-              const hasMic = Boolean(stream && stream.getAudioTracks().length > 0 && isMicEnabledRef.current);
-              const hasCam = Boolean(
-                stream && stream.getVideoTracks().length > 0 && isCameraEnabledRef.current
-              );
-              sendWs({
-                type: 'media:state',
-                roomId: msg.roomId,
-                micEnabled: hasMic,
-                cameraEnabled: hasCam,
-              });
-
-              if (msg.initiator) {
-                try {
-                  makingOfferRef.current = true;
-                  const offer = await pc.createOffer();
-                  if (roomIdRef.current !== msg.roomId || pc.signalingState === 'closed') return;
-                  await pc.setLocalDescription(offer);
-                  sendWs({
-                    type: 'signal:offer',
-                    roomId: msg.roomId,
-                    payload: pc.localDescription?.toJSON() ?? offer,
-                  });
-                } catch {
-                  setConnectionError('Không thể khởi tạo phiên gọi video.');
-                } finally {
-                  makingOfferRef.current = false;
-                }
-              }
+            const stream = localStreamRef.current;
+            const hasMic = Boolean(
+              stream && stream.getAudioTracks().length > 0 && isMicEnabledRef.current
+            );
+            const hasCam = Boolean(
+              stream && stream.getVideoTracks().length > 0 && isCameraEnabledRef.current
+            );
+            sendWs({
+              type: 'media:state',
+              roomId: msg.roomId,
+              micEnabled: hasMic,
+              cameraEnabled: hasCam,
             });
-            break;
-          }
-          case 'signal:offer': {
-            enqueueSignal(async () => {
-              if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
-              const pc = pcRef.current;
+
+            if (msg.initiator) {
               try {
-                const offerCollision =
-                  makingOfferRef.current || pc.signalingState !== 'stable';
-                ignoreOfferRef.current = !politeRef.current && offerCollision;
-                if (ignoreOfferRef.current) {
-                  return;
-                }
+                makingOfferRef.current = true;
+                const offer = await pc.createOffer();
+                if (roomIdRef.current !== msg.roomId || pc.signalingState === 'closed') return;
+                await pc.setLocalDescription(offer);
+                sendWs({
+                  type: 'signal:offer',
+                  roomId: msg.roomId,
+                  payload: pc.localDescription?.toJSON() ?? offer,
+                });
+              } catch {
+                setConnectionError('Không thể khởi tạo phiên gọi video.');
+              } finally {
+                makingOfferRef.current = false;
+              }
+            }
+          });
+          break;
+        }
+        case 'signal:offer': {
+          enqueueSignal(async () => {
+            if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
+            const pc = pcRef.current;
+            try {
+              const offerCollision =
+                makingOfferRef.current || pc.signalingState !== 'stable';
+              ignoreOfferRef.current = !politeRef.current && offerCollision;
+              if (ignoreOfferRef.current) {
+                return;
+              }
 
+              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+              await flushPendingCandidates(pc);
+
+              if (roomIdRef.current !== msg.roomId || pc.signalingState === 'closed') return;
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              sendWs({
+                type: 'signal:answer',
+                roomId: msg.roomId,
+                payload: pc.localDescription?.toJSON() ?? answer,
+              });
+            } catch {
+              setConnectionError('Lỗi đàm phán tín hiệu video.');
+            }
+          });
+          break;
+        }
+        case 'signal:answer': {
+          enqueueSignal(async () => {
+            if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
+            const pc = pcRef.current;
+            try {
+              if (pc.signalingState === 'have-local-offer') {
                 await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
                 await flushPendingCandidates(pc);
-
-                if (roomIdRef.current !== msg.roomId || pc.signalingState === 'closed') return;
-                const answer = await pc.createAnswer();
-                await pc.setLocalDescription(answer);
-                sendWs({
-                  type: 'signal:answer',
-                  roomId: msg.roomId,
-                  payload: pc.localDescription?.toJSON() ?? answer,
-                });
-              } catch {
-                setConnectionError('Lỗi đàm phán tín hiệu video.');
               }
-            });
-            break;
-          }
-          case 'signal:answer': {
-            enqueueSignal(async () => {
-              if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
-              const pc = pcRef.current;
-              try {
-                if (pc.signalingState === 'have-local-offer') {
-                  await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
-                  await flushPendingCandidates(pc);
-                }
-              } catch {
-                // Ignore out-of-order answers
-              }
-            });
-            break;
-          }
-          case 'signal:ice-candidate': {
-            enqueueSignal(async () => {
-              if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
-              const pc = pcRef.current;
-              if (pc.remoteDescription && pc.remoteDescription.type) {
-                try {
-                  await pc.addIceCandidate(new RTCIceCandidate(msg.payload));
-                } catch {
-                  if (!ignoreOfferRef.current) {
-                    // Ignore late/invalid candidates
-                  }
-                }
-              } else {
-                pendingCandidatesRef.current.push(msg.payload);
-              }
-            });
-            break;
-          }
-          case 'media:state': {
-            if (roomIdRef.current !== msg.roomId) return;
-            setPartnerMediaState({
-              micEnabled: msg.micEnabled,
-              cameraEnabled: msg.cameraEnabled,
-            });
-            break;
-          }
-          case 'chat:message': {
-            if (roomIdRef.current !== msg.message.roomId) return;
-            setMessages((prev) => {
-              if (prev.some((m) => m.id === msg.message.id)) return prev;
-              return [...prev, msg.message];
-            });
-            break;
-          }
-          case 'partner-left': {
-            if (roomIdRef.current !== msg.roomId) return;
-            cleanupPeerConnection();
-            roomIdRef.current = null;
-            setPartnerLeftReason(msg.reason);
-            setCallStatus('partner-left');
-
-            if (autoRequeueRef.current) {
-              clearAutoRequeue();
-              autoRequeueTimerRef.current = window.setTimeout(() => {
-                setPartnerLeftReason(null);
-                setPartner(null);
-                setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
-                setMessages([]);
-                setCallDuration(0);
-                setCallStatus('searching');
-                sendWs({
-                  type: 'join-queue',
-                  displayName: displayNameRef.current,
-                  topic: topicRef.current,
-                });
-              }, 1600);
+            } catch {
+              // Ignore out-of-order answers
             }
-            break;
-          }
-          case 'error': {
-            setConnectionError(msg.message);
-            break;
-          }
+          });
+          break;
         }
+        case 'signal:ice-candidate': {
+          enqueueSignal(async () => {
+            if (roomIdRef.current !== msg.roomId || !pcRef.current) return;
+            const pc = pcRef.current;
+            if (pc.remoteDescription && pc.remoteDescription.type) {
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(msg.payload));
+              } catch {
+                if (!ignoreOfferRef.current) {
+                  // Ignore late/invalid candidates
+                }
+              }
+            } else {
+              pendingCandidatesRef.current.push(msg.payload);
+            }
+          });
+          break;
+        }
+        case 'media:state': {
+          if (roomIdRef.current !== msg.roomId) return;
+          setPartnerMediaState({
+            micEnabled: msg.micEnabled,
+            cameraEnabled: msg.cameraEnabled,
+          });
+          break;
+        }
+        case 'chat:message': {
+          if (roomIdRef.current !== msg.message.roomId) return;
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === msg.message.id)) return prev;
+            return [...prev, msg.message];
+          });
+          break;
+        }
+        case 'partner-left': {
+          if (roomIdRef.current !== msg.roomId) return;
+          cleanupPeerConnection();
+          roomIdRef.current = null;
+          setPartnerLeftReason(msg.reason);
+          setCallStatus('partner-left');
+
+          if (autoRequeueRef.current) {
+            clearAutoRequeue();
+            autoRequeueTimerRef.current = window.setTimeout(() => {
+              setPartnerLeftReason(null);
+              setPartner(null);
+              setPartnerMediaState({ micEnabled: true, cameraEnabled: true });
+              setMessages([]);
+              setCallDuration(0);
+              callStatusRef.current = 'searching';
+              setCallStatus('searching');
+              sendWs({
+                type: 'join-queue',
+                displayName: displayNameRef.current,
+                topic: topicRef.current,
+              });
+            }, 1600);
+          }
+          break;
+        }
+        case 'error': {
+          setConnectionError(msg.message);
+          break;
+        }
+      }
+    };
+
+    const closeSse = () => {
+      if (sseRef.current) {
+        sseRef.current.close();
+        sseRef.current = null;
+      }
+    };
+
+    const closeWs = () => {
+      clearHandshakeTimer();
+      if (wsRef.current) {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onerror = null;
+        wsRef.current.onclose = null;
+        if (
+          wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING
+        ) {
+          wsRef.current.close();
+        }
+        wsRef.current = null;
+      }
+    };
+
+    const connectSse = () => {
+      if (disposed) return;
+      closeWs();
+      closeSse();
+      transportModeRef.current = 'sse';
+
+      const es = new EventSource('/api/events');
+      sseRef.current = es;
+
+      es.onmessage = (event) => {
+        handleServerMessage(event.data as string);
       };
 
-      ws.onclose = () => {
-        setWsConnected(false);
-        wsRef.current = null;
-        if (!disposed) {
+      es.onerror = () => {
+        if (disposed) return;
+        if (es.readyState === EventSource.CLOSED) {
+          setWsConnected(false);
+          closeSse();
           reconnectTimerRef.current = window.setTimeout(() => {
             backoffMs = Math.min(backoffMs * 1.5, 6000);
-            connect();
+            connectSse();
           }, backoffMs);
         }
       };
     };
 
-    connect();
+    const connectWs = () => {
+      if (disposed) return;
+      closeSse();
+      closeWs();
+      transportModeRef.current = 'ws';
+
+      let wsOpened = false;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      } catch {
+        connectSse();
+        return;
+      }
+      wsRef.current = ws;
+
+      // If WebSocket upgrade is blocked/stalled by a proxy, fall back to HTTP SSE within 2.5s
+      handshakeTimer = window.setTimeout(() => {
+        if (!disposed && !wsOpened) {
+          connectSse();
+        }
+      }, 2500);
+
+      ws.onopen = () => {
+        wsOpened = true;
+        clearHandshakeTimer();
+        setWsConnected(true);
+        setConnectionError(null);
+        backoffMs = 1000;
+      };
+
+      ws.onmessage = (event) => {
+        handleServerMessage(event.data as string);
+      };
+
+      ws.onerror = () => {
+        if (!disposed && !wsOpened) {
+          connectSse();
+        }
+      };
+
+      ws.onclose = () => {
+        clearHandshakeTimer();
+        wsRef.current = null;
+        if (disposed) return;
+        setWsConnected(false);
+
+        if (!wsOpened) {
+          connectSse();
+          return;
+        }
+
+        reconnectTimerRef.current = window.setTimeout(() => {
+          backoffMs = Math.min(backoffMs * 1.5, 6000);
+          connectWs();
+        }, backoffMs);
+      };
+    };
+
+    connectWs();
 
     return () => {
       disposed = true;
+      clearHandshakeTimer();
       clearAutoRequeue();
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
+      closeWs();
+      closeSse();
       cleanupPeerConnection();
       stopLocalMedia();
     };
