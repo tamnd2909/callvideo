@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { MicOff, User, VideoOff } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { MicOff, User, VideoOff, Volume2 } from 'lucide-react';
 
 interface VideoTileProps {
   stream: MediaStream | null;
@@ -27,23 +27,88 @@ export function VideoTile({
   className = '',
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [, setTrackVersion] = useState(0);
 
   const hasLiveVideoTrack =
-    Boolean(stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)) &&
-    isCameraActive;
+    Boolean(
+      stream &&
+        stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+    ) && isCameraActive;
+
+  useEffect(() => {
+    if (!stream) {
+      setAutoplayBlocked(false);
+      return;
+    }
+
+    const bump = () => setTrackVersion((v) => v + 1);
+    const tracks = stream.getTracks();
+
+    stream.addEventListener('addtrack', bump);
+    stream.addEventListener('removetrack', bump);
+    tracks.forEach((t) => {
+      t.addEventListener('mute', bump);
+      t.addEventListener('unmute', bump);
+      t.addEventListener('ended', bump);
+    });
+
+    return () => {
+      stream.removeEventListener('addtrack', bump);
+      stream.removeEventListener('removetrack', bump);
+      tracks.forEach((t) => {
+        t.removeEventListener('mute', bump);
+        t.removeEventListener('unmute', bump);
+        t.removeEventListener('ended', bump);
+      });
+    };
+  }, [stream]);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+
+    el.muted = muted;
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    if (stream) {
-      el.play().catch(() => {
-        // Autoplay may require interaction on some browsers if unmuted
-      });
+
+    if (!stream) {
+      setAutoplayBlocked(false);
+      return;
     }
-  }, [stream]);
+
+    const playVideo = async () => {
+      try {
+        await el.play();
+        setAutoplayBlocked(false);
+      } catch {
+        // If browser blocked unmuted autoplay, play muted so video frames render immediately
+        if (!muted) {
+          el.muted = true;
+          try {
+            await el.play();
+            setAutoplayBlocked(true);
+          } catch {
+            setAutoplayBlocked(true);
+          }
+        }
+      }
+    };
+
+    void playVideo();
+  }, [stream, muted]);
+
+  const handleUnmuteClick = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = false;
+    el.play()
+      .then(() => setAutoplayBlocked(false))
+      .catch(() => {
+        // Ignore if still blocked
+      });
+  };
 
   const initials = label
     .split(' ')
@@ -82,6 +147,17 @@ export function VideoTile({
             </div>
           )}
         </div>
+      )}
+
+      {autoplayBlocked && !muted && !compact && (
+        <button
+          type="button"
+          onClick={handleUnmuteClick}
+          className="absolute top-4 right-4 z-20 inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-lg transition-colors"
+        >
+          <Volume2 className="w-4 h-4" />
+          <span>Bấm để bật âm thanh</span>
+        </button>
       )}
 
       {/* Measured contrast scrim at bottom */}

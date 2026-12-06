@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
+  Check,
+  Copy,
   FlipHorizontal,
   Loader2,
   MessageSquare,
@@ -31,6 +33,7 @@ export default function App() {
   const [mirroredSelf, setMirroredSelf] = useState(true);
   const [isChatOpen, setIsChatOpen] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const {
     wsConnected,
@@ -38,6 +41,7 @@ export default function App() {
     stats,
     callStatus,
     partner,
+    partnerMediaState,
     partnerLeftReason,
     callDuration,
     localStream,
@@ -58,6 +62,7 @@ export default function App() {
     nextPartner,
     blockAndNext,
     stopSearch,
+    retryConnection,
     sendChatMessage,
   } = useVideoMatch({
     displayName,
@@ -113,6 +118,14 @@ export default function App() {
   }, [displayName, clientId]);
 
   const inCallWorkspace = callStatus !== 'idle';
+
+  const handleCopyInviteLink = () => {
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(window.location.href).then(() => {
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    });
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#090B10] text-slate-100">
@@ -469,8 +482,11 @@ export default function App() {
               {/* Remote Video */}
               <VideoTile
                 stream={remoteStream}
-                isCameraActive={Boolean(remoteStream && remoteStream.getVideoTracks().length > 0)}
-                isMicActive
+                isCameraActive={
+                  Boolean(remoteStream && remoteStream.getVideoTracks().length > 0) &&
+                  partnerMediaState.cameraEnabled
+                }
+                isMicActive={partnerMediaState.micEnabled}
                 label={partner?.displayName || 'Đang tìm đối phương'}
                 sublabel={partner ? partnerTopicLabel : undefined}
                 timerText={callStatus === 'connected' ? formatDuration(callDuration) : undefined}
@@ -494,16 +510,30 @@ export default function App() {
                   {stats.onlineCount <= 1 && (
                     <p className="mt-3 text-xs text-slate-400 max-w-md">
                       Hiện tại chỉ có một mình bạn trực tuyến. Bạn có thể mở thêm một tab trình
-                      duyệt khác hoặc chia sẻ liên kết để gọi thử ngay.
+                      duyệt khác hoặc chia sẻ liên kết bên dưới để gọi thử ngay.
                     </p>
                   )}
-                  <button
-                    type="button"
-                    onClick={stopSearch}
-                    className="mt-6 px-4 py-2 rounded-lg bg-[#1A202D] hover:bg-[#232B3C] text-slate-200 text-sm font-medium transition-colors whitespace-nowrap"
-                  >
-                    Hủy tìm kiếm
-                  </button>
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={handleCopyInviteLink}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors whitespace-nowrap"
+                    >
+                      {copiedLink ? (
+                        <Check className="w-4 h-4" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                      <span>{copiedLink ? 'Đã sao chép liên kết' : 'Sao chép liên kết'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={stopSearch}
+                      className="px-4 py-2 rounded-lg bg-[#1A202D] hover:bg-[#232B3C] text-slate-200 text-sm font-medium transition-colors whitespace-nowrap"
+                    >
+                      Hủy tìm kiếm
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -552,8 +582,28 @@ export default function App() {
               )}
 
               {connectionError && (
-                <div className="absolute top-4 left-4 right-4 sm:right-auto max-w-md px-4 py-2.5 rounded-lg bg-rose-950/90 border border-rose-500/40 text-xs text-rose-200">
-                  {connectionError}
+                <div className="absolute top-4 left-4 right-4 sm:right-auto max-w-md px-4 py-3 rounded-lg bg-rose-950/95 border border-rose-500/40 text-xs text-rose-100 z-20 flex flex-col gap-2">
+                  <p>{connectionError}</p>
+                  {partner && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={retryConnection}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Thử kết nối lại</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={nextPartner}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1A202D] hover:bg-[#252E40] text-slate-100 font-medium transition-colors"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" />
+                        <span>Người khác</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -592,29 +642,45 @@ export default function App() {
                 <button
                   type="button"
                   onClick={toggleMic}
-                  disabled={!localStream}
-                  title={isMicEnabled ? 'Tắt micro' : 'Bật micro'}
+                  disabled={isRequestingMedia}
+                  title={
+                    !localStream || localStream.getAudioTracks().length === 0
+                      ? 'Cấp quyền và bật micro'
+                      : isMicEnabled
+                        ? 'Tắt micro'
+                        : 'Bật micro'
+                  }
                   className={`inline-flex items-center justify-center w-10 h-10 rounded-lg transition-colors ${
-                    isMicEnabled
+                    isMicEnabled && localStream && localStream.getAudioTracks().length > 0
                       ? 'bg-[#19202E] text-slate-100 hover:bg-[#232D40]'
                       : 'bg-rose-600/20 text-rose-300 border border-rose-500/30 hover:bg-rose-600/30'
                   } disabled:opacity-40`}
                 >
-                  {isMicEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                  {isMicEnabled && localStream && localStream.getAudioTracks().length > 0 ? (
+                    <Mic className="w-4 h-4" />
+                  ) : (
+                    <MicOff className="w-4 h-4" />
+                  )}
                 </button>
 
                 <button
                   type="button"
                   onClick={toggleCamera}
-                  disabled={!localStream}
-                  title={isCameraEnabled ? 'Tắt camera' : 'Bật camera'}
+                  disabled={isRequestingMedia}
+                  title={
+                    !localStream || localStream.getVideoTracks().length === 0
+                      ? 'Cấp quyền và bật camera'
+                      : isCameraEnabled
+                        ? 'Tắt camera'
+                        : 'Bật camera'
+                  }
                   className={`inline-flex items-center justify-center w-10 h-10 rounded-lg transition-colors ${
-                    isCameraEnabled
+                    isCameraEnabled && localStream && localStream.getVideoTracks().length > 0
                       ? 'bg-[#19202E] text-slate-100 hover:bg-[#232D40]'
                       : 'bg-rose-600/20 text-rose-300 border border-rose-500/30 hover:bg-rose-600/30'
                   } disabled:opacity-40`}
                 >
-                  {isCameraEnabled ? (
+                  {isCameraEnabled && localStream && localStream.getVideoTracks().length > 0 ? (
                     <Video className="w-4 h-4" />
                   ) : (
                     <VideoOff className="w-4 h-4" />

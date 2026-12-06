@@ -278,6 +278,31 @@ async function startServer() {
     res.json({ ok: true, ...getStats() });
   });
 
+  app.get('/api/ice-servers', (_req, res) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+    ];
+
+    const turnUrlsRaw = process.env.TURN_URLS?.trim();
+    if (turnUrlsRaw) {
+      const urls = turnUrlsRaw
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (urls.length > 0) {
+        iceServers.push({
+          urls,
+          ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
+          ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL } : {}),
+        });
+      }
+    }
+
+    res.json({ iceServers });
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -297,7 +322,7 @@ async function startServer() {
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    maxPayload: 64 * 1024,
+    maxPayload: 256 * 1024,
   });
 
   wss.on('connection', (ws) => {
@@ -389,6 +414,28 @@ async function startServer() {
             type: msg.type,
             roomId: msg.roomId,
             payload: msg.payload,
+          });
+          break;
+        }
+        case 'media:state': {
+          if (
+            typeof msg.roomId !== 'string' ||
+            client.roomId !== msg.roomId ||
+            typeof msg.micEnabled !== 'boolean' ||
+            typeof msg.cameraEnabled !== 'boolean'
+          ) {
+            return;
+          }
+          const room = activeRooms.get(msg.roomId);
+          if (!room) return;
+          const partner = getPartner(room, clientId);
+          if (!partner) return;
+
+          sendJson(partner.ws, {
+            type: 'media:state',
+            roomId: msg.roomId,
+            micEnabled: msg.micEnabled,
+            cameraEnabled: msg.cameraEnabled,
           });
           break;
         }

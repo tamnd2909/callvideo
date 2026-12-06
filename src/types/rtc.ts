@@ -42,6 +42,11 @@ export interface ServerStats {
   inCallCount: number;
 }
 
+export interface PartnerMediaState {
+  micEnabled: boolean;
+  cameraEnabled: boolean;
+}
+
 export type ServerMessage =
   | { type: 'welcome'; clientId: string; stats: ServerStats }
   | { type: 'stats'; onlineCount: number; searchingCount: number; inCallCount: number }
@@ -51,5 +56,6 @@ export type ServerMessage =
   | { type: 'signal:offer'; roomId: string; payload: RTCSessionDescriptionInit }
   | { type: 'signal:answer'; roomId: string; payload: RTCSessionDescriptionInit }
   | { type: 'signal:ice-candidate'; roomId: string; payload: RTCIceCandidateInit }
+  | { type: 'media:state'; roomId: string; micEnabled: boolean; cameraEnabled: boolean }
   | { type: 'chat:message'; message: ChatMessage }
   | { type: 'error'; message: string };
