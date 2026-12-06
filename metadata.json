@@ -1,0 +1,11 @@
+{
+  "name": "callvideo",
+  "description": "Ứng dụng gọi video trực tuyến ngẫu nhiên theo thời gian thực, cho phép ghép đôi nhanh và bấm Tiếp theo để chuyển sang cuộc trò chuyện mới.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
